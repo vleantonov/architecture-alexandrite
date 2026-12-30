@@ -1,0 +1,83 @@
+@startuml
+hide footbox
+skinparam backgroundColor #FFFFFF
+skinparam dpi 145
+skinparam shadowing false
+skinparam roundcorner 10
+skinparam defaultFontName Arial
+skinparam defaultFontColor #183651
+skinparam sequence {
+  ArrowColor #24537B
+  ArrowFontColor #173752
+  ArrowFontSize 15
+  LifeLineBorderColor #8AA3B9
+  ParticipantFontSize 16
+  ParticipantFontStyle bold
+  ParticipantFontColor #163F62
+  ParticipantBorderColor #397095
+  ParticipantBackgroundColor #E8F2FB
+  DividerBackgroundColor #174A72
+  DividerBorderColor #174A72
+  DividerFontColor #FFFFFF
+  DividerFontSize 16
+  GroupBorderColor #7998B4
+  GroupHeaderFontSize 14
+  GroupFontSize 14
+  GroupBackgroundColor #EFF5FA
+  MessageAlign center
+}
+skinparam ParticipantPadding 19
+skinparam BoxPadding 8
+skinparam ResponseMessageBelowArrow false
+actor "Оператор" as User
+participant "MES\nReact" as UI
+participant "MES API\nC#" as API
+participant "Кеш в MES API\nIMemoryCache" as Cache #DDF4EE
+database "MES DB\nPostgreSQL" as DB
+
+== 1   Чтение первой страницы ==
+User -> UI : Открыть список
+UI -> API : GET /orders\nФильтр и сортировка
+API -> API : Проверить доступ, собрать ключ K,\nзапомнить поколение g
+API -> Cache : Найти страницу K:g
+alt Есть свежая страница
+  Cache --> API : Строки и курсор
+else Промах или истёк TTL
+  Cache --> API : Нет данных
+  API -> API : Один загрузчик на ключ K:g
+  API -> DB : SELECT первой страницы
+  DB --> API : Строки с версиями и курсор
+  alt g не изменилось и TTL не истёк
+    API -> Cache : Сохранить K:g\nTTL = 2 с − время SELECT
+  else g изменилось во время SELECT
+    API -> API : Отбросить снимок
+    API -> DB : Перечитать без кеша
+    DB --> API : Свежая страница
+  else g прежнее, но TTL уже истёк
+    API -> API : Отдать без кеширования
+  end
+end
+API --> UI : 200 · Страница заказов
+UI --> User : Показать список
+
+== 2   Смена статуса при назначении ==
+User -> UI : Взять заказ
+UI -> API : POST /orders/{id}/claim\nВерсия строки
+API -> DB : BEGIN · UPDATE по ID и версии, если заказ\nодобрен и исполнитель не назначен
+alt Обновлена одна строка
+  DB --> API : MANUFACTURING_STARTED и новая версия
+  API -> DB : Записать событие в outbox · COMMIT
+  DB --> API : Транзакция зафиксирована
+  API -> Cache : Сменить поколение\nвсех списков: g → g + 1
+  API --> UI : 200 · Заказ назначен
+  UI -> UI : Убрать строку, обновить список
+else Строка уже изменилась
+  DB --> API : Обновлено 0 строк
+  API -> DB : ROLLBACK
+  API --> UI : 409 · Обновить список
+  UI -> API : Запросить актуальную страницу
+  API -> DB : SELECT без кеша
+  DB --> API : Свежая страница
+  API --> UI : 200 · Актуальные данные
+end
+@enduml
